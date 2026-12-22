@@ -37,14 +37,17 @@
 <hr>
 <h3>Whisper speed test</h3>
 <div>
-  <input type="file" id="file" accept="video/*,audio/*">
+  <select id="model"><option value="onnx-community/whisper-base.en">Whisper base</option><option value="onnx-community/whisper-tiny.en">Whisper tiny</option></select>
+  <select id="device"><option value="auto">Auto (GPU if available)</option><option value="wasm">CPU only</option></select>
   <button id="whisper">Test Whisper speed</button>
 </div>
-<pre id="wlog">Uses the clip you just recorded, or a file you choose above.</pre>
+<div><input type="file" id="file" accept="video/*,audio/*"></div>
+<pre id="wlog">Uses the sound from the clip you just recorded. Leave the file picker empty on the iPhone.</pre>
 
 <script type="module">
 const $ = (id) => document.getElementById(id);
 let stream = null, recorder = null, chunks = [], lastBlob = null, startedAt = 0;
+let audioRecorder = null, audioChunks = [], lastAudio = null;
 
 async function refreshCameraList() {
   const keep = $('cam').value;
@@ -119,7 +122,14 @@ function startRecording() {
     $('rec').disabled = false;
     $('stop').disabled = true;
   };
+  const audioMime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find((m) => MediaRecorder.isTypeSupported(m)) || '';
+  audioRecorder = new MediaRecorder(new MediaStream(stream.getAudioTracks()), { mimeType: audioMime });
+  audioChunks = [];
+  audioRecorder.ondataavailable = (e) => { if (e.data.size) audioChunks.push(e.data); };
+  audioRecorder.onstop = () => { lastAudio = new Blob(audioChunks, { type: audioRecorder.mimeType }); };
+
   recorder.start(1000);
+  audioRecorder.start(1000);
   startedAt = performance.now();
   $('rec').disabled = true;
   $('stop').disabled = false;
@@ -129,15 +139,21 @@ function startRecording() {
 function log(text) { $('wlog').textContent = text; }
 
 async function whisperTest() {
-  const source = $('file').files[0] || lastBlob;
-  if (!source) { log('Record a clip or choose a file first.'); return; }
+  const file = $('file').files[0];
+  const source = file || lastAudio;
+  if (!source) { log('Record a clip first (it saves a small sound-only copy for this test), or choose a file.'); return; }
+  if (file && file.size > 60e6) {
+    log(`That file is ${(file.size / 1e6).toFixed(0)} MB. Large videos crash Safari here. Record a new clip on this page instead, and leave the file picker empty.`);
+    return;
+  }
   try {
-    log('Loading Whisper. The first run downloads the model (100 to 200 MB), so give it a minute...');
+    const model = $('model').value;
+    log(`Loading ${model}. The first run downloads the model, so give it a minute...`);
     const { pipeline } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
-    const device = navigator.gpu ? 'webgpu' : 'wasm';
+    const device = $('device').value === 'auto' ? (navigator.gpu ? 'webgpu' : 'wasm') : $('device').value;
     const dtype = device === 'webgpu' ? { encoder_model: 'fp32', decoder_model_merged: 'q4' } : 'q8';
     const t0 = performance.now();
-    const asr = await pipeline('automatic-speech-recognition', 'onnx-community/whisper-base.en', { device, dtype });
+    const asr = await pipeline('automatic-speech-recognition', model, { device, dtype });
     const loadSecs = (performance.now() - t0) / 1000;
 
     const ctx = new AudioContext({ sampleRate: 16000 });
@@ -160,7 +176,7 @@ async function whisperTest() {
 
 $('start').onclick = startCamera;
 $('rec').onclick = startRecording;
-$('stop').onclick = () => recorder && recorder.stop();
+$('stop').onclick = () => { if (recorder) recorder.stop(); if (audioRecorder) audioRecorder.stop(); };
 $('whisper').onclick = whisperTest;
 </script>
 </body>
