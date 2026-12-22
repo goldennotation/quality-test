@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recording quality test</title>
+<style>
+  body { font: 15px -apple-system, system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 14px; }
+  h3 { margin: 0 0 10px; }
+  select, button, input[type=text] { font-size: 15px; padding: 8px 10px; margin: 4px 4px 4px 0; border-radius: 8px; border: 1px solid #444; background: #222; color: #eee; }
+  button:disabled { opacity: .4; }
+  #rec:not(:disabled) { background: #b3261e; border-color: #b3261e; }
+  video { width: 100%; max-height: 55vh; background: #000; border-radius: 8px; margin-top: 8px; }
+  pre { background: #1c1c1c; padding: 10px; white-space: pre-wrap; font-size: 13px; border-radius: 8px; }
+  hr { border: 0; border-top: 1px solid #333; margin: 18px 0; }
+</style>
+</head>
+<body>
+<h3>Recording quality test</h3>
+
+<div>
+  <input type="text" id="label" placeholder="Clip name (A, B or C)" size="18">
+  <select id="cam"><option value="">Default camera</option><option value="user">Front camera (phone)</option><option value="environment">Back camera (phone)</option></select>
+  <select id="shape"><option value="portrait">Vertical 9:16</option><option value="landscape">Landscape 16:9</option></select>
+  <select id="res"><option value="2160">Ask for 4K</option><option value="1080">Ask for 1080p</option></select>
+</div>
+<div>
+  <button id="start">Start camera</button>
+  <button id="rec" disabled>Record</button>
+  <button id="stop" disabled>Stop</button>
+</div>
+
+<video id="preview" autoplay muted playsinline></video>
+<pre id="info">Press "Start camera". Allow camera and microphone when asked.</pre>
+<div id="out"></div>
+
+<hr>
+<h3>Whisper speed test</h3>
+<div>
+  <input type="file" id="file" accept="video/*,audio/*">
+  <button id="whisper">Test Whisper speed</button>
+</div>
+<pre id="wlog">Uses the clip you just recorded, or a file you choose above.</pre>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+let stream = null, recorder = null, chunks = [], lastBlob = null, startedAt = 0;
+
+async function refreshCameraList() {
+  const keep = $('cam').value;
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  $('cam').innerHTML =
+    '<option value="">Default camera</option>' +
+    '<option value="user">Front camera (phone)</option>' +
+    '<option value="environment">Back camera (phone)</option>' +
+    cams.map((d, i) => `<option value="${d.deviceId}">${d.label || 'Camera ' + (i + 1)}</option>`).join('');
+  $('cam').value = keep;
+}
+
+function showInfo(extra = '') {
+  const track = stream.getVideoTracks()[0];
+  const s = track.getSettings();
+  $('info').textContent =
+    `Camera: ${track.label}\n` +
+    `Delivered: ${s.width} x ${s.height} at ${Math.round(s.frameRate || 0)} fps\n` + extra;
+}
+
+async function startCamera() {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  const shortSide = Number($('res').value);
+  const longSide = shortSide === 2160 ? 3840 : 1920;
+  const portrait = $('shape').value === 'portrait';
+  const video = {
+    width: { ideal: portrait ? shortSide : longSide },
+    height: { ideal: portrait ? longSide : shortSide },
+    frameRate: { ideal: 30 },
+  };
+  const cam = $('cam').value;
+  if (cam === 'user' || cam === 'environment') video.facingMode = cam;
+  else if (cam) video.deviceId = { exact: cam };
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video,
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+  } catch (err) {
+    $('info').textContent = `Camera failed: ${err.name}. ${err.message}`;
+    return;
+  }
+  $('preview').srcObject = stream;
+  await refreshCameraList();
+  showInfo();
+  $('rec').disabled = false;
+}
+
+function startRecording() {
+  const mime = [
+    'video/mp4;codecs=avc1.640028,mp4a.40.2',
+    'video/mp4',
+    'video/webm;codecs=vp9,opus',
+    'video/webm',
+  ].find((m) => MediaRecorder.isTypeSupported(m)) || '';
+  const bitrate = Number($('res').value) === 2160 ? 40e6 : 16e6;
+  recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bitrate, audioBitsPerSecond: 192000 });
+  chunks = [];
+  recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => {
+    lastBlob = new Blob(chunks, { type: recorder.mimeType });
+    const secs = (performance.now() - startedAt) / 1000;
+    const mb = lastBlob.size / 1e6;
+    const ext = recorder.mimeType.includes('mp4') ? 'mp4' : 'webm';
+    const name = `${$('label').value.trim() || 'clip'}.${ext}`;
+    const url = URL.createObjectURL(lastBlob);
+    $('out').innerHTML =
+      `<p>${name}: ${mb.toFixed(1)} MB, ${(mb * 8 / secs).toFixed(1)} Mbit/s, ${recorder.mimeType}</p>` +
+      `<a href="${url}" download="${name}"><button>Save ${name}</button></a>` +
+      `<video src="${url}" controls playsinline style="max-height:30vh"></video>`;
+    showInfo(`Recorded ${secs.toFixed(1)} s as ${recorder.mimeType}`);
+    $('rec').disabled = false;
+    $('stop').disabled = true;
+  };
+  recorder.start(1000);
+  startedAt = performance.now();
+  $('rec').disabled = true;
+  $('stop').disabled = false;
+  showInfo('Recording...');
+}
+
+function log(text) { $('wlog').textContent = text; }
+
+async function whisperTest() {
+  const source = $('file').files[0] || lastBlob;
+  if (!source) { log('Record a clip or choose a file first.'); return; }
+  try {
+    log('Loading Whisper. The first run downloads the model (100 to 200 MB), so give it a minute...');
+    const { pipeline } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
+    const device = navigator.gpu ? 'webgpu' : 'wasm';
+    const dtype = device === 'webgpu' ? { encoder_model: 'fp32', decoder_model_merged: 'q4' } : 'q8';
+    const t0 = performance.now();
+    const asr = await pipeline('automatic-speech-recognition', 'onnx-community/whisper-base.en', { device, dtype });
+    const loadSecs = (performance.now() - t0) / 1000;
+
+    const ctx = new AudioContext({ sampleRate: 16000 });
+    const audio = (await ctx.decodeAudioData(await source.arrayBuffer())).getChannelData(0);
+    const audioSecs = audio.length / 16000;
+
+    const t1 = performance.now();
+    const result = await asr(audio, { chunk_length_s: 30, return_timestamps: true });
+    const took = (performance.now() - t1) / 1000;
+    log(
+      `Ran on: ${device}\n` +
+      `Model load: ${loadSecs.toFixed(1)} s\n` +
+      `Transcribed ${audioSecs.toFixed(1)} s of audio in ${took.toFixed(1)} s\n\n` +
+      result.text.trim()
+    );
+  } catch (err) {
+    log(`Whisper failed: ${err.message}`);
+  }
+}
+
+$('start').onclick = startCamera;
+$('rec').onclick = startRecording;
+$('stop').onclick = () => recorder && recorder.stop();
+$('whisper').onclick = whisperTest;
+</script>
+</body>
+</html>
